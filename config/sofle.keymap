@@ -134,7 +134,7 @@
 &kp TAB    &kp Q      &kp W      &kp E      &kp R      &kp T                                       &ext_power EP_TOG &rgb_ug RGB_HUD &rgb_ug RGB_HUI &rgb_ug RGB_SAD &rgb_ug RGB_SAI &rgb_ug RGB_EFF
 &kp LCTRL  &kp A      &kp S      &kp D      &kp F      &kp G                                       &none             &rgb_ug RGB_BRD &rgb_ug RGB_BRI &none           &none           &none
 &kp LSHFT  &kp Z      &kp X      &kp C      &kp V      &kp B      &kp C_MUTE        &kp C_PP       &none             &none           &none           &none           &none           &rgb_ug RGB_TOG
-           &kp LGUI   &kp LALT   &kp SPACE  &mo RAISE  &kp ENTER  &none             &tog ADJUST    &none             &none           &none           &none
+                      &kp LGUI   &kp LALT   &kp SPACE  &mo RAISE  &kp ENTER         &tog ADJUST    &none             &none           &none           &none           
             >;
             sensor-bindings = <&inc_dec_kp C_PREV C_NEXT &inc_dec_kp C_VOL_DN C_VOL_UP>;
         };
