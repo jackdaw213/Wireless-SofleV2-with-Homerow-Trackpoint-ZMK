@@ -1,0 +1,5 @@
+if(CONFIG_ZMK_HOSTLINK)
+    zephyr_library()
+    zephyr_library_sources(src/hostlink.c)
+    zephyr_library_include_directories(${APPLICATION_SOURCE_DIR}/include)
+endif()

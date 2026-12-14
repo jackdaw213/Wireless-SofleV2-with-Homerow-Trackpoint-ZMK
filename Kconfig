@@ -1,0 +1,7 @@
+config ZMK_HOSTLINK
+    bool "Host link: layer/battery feed and host layer commands over BLE GATT"
+    depends on ZMK_BLE && (!ZMK_SPLIT || ZMK_SPLIT_ROLE_CENTRAL)
+    default n
+    help
+      Adds a BLE GATT service with the layer and battery state (notify)
+      and layer commands (write). See README-hostlink.md.
