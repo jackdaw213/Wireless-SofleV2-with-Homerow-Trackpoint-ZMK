@@ -2,6 +2,7 @@
 #include <string.h>
 
 #include <zephyr/bluetooth/att.h>
+#include <zephyr/bluetooth/conn.h>
 #include <zephyr/bluetooth/gatt.h>
 #include <zephyr/bluetooth/uuid.h>
 #include <zephyr/kernel.h>
@@ -10,11 +11,19 @@
 #include <zephyr/sys/byteorder.h>
 #include <zephyr/sys/util.h>
 
+#include <zmk/ble.h>
 #include <zmk/battery.h>
+#include <zmk/endpoints.h>
 #include <zmk/event_manager.h>
+#include <zmk/events/ble_active_profile_changed.h>
 #include <zmk/events/battery_state_changed.h>
+#include <zmk/events/endpoint_changed.h>
 #include <zmk/events/layer_state_changed.h>
 #include <zmk/keymap.h>
+#if IS_ENABLED(CONFIG_ZMK_USB)
+#include <zmk/events/usb_conn_state_changed.h>
+#include <zmk/usb.h>
+#endif
 
 LOG_MODULE_REGISTER(zmk_hostlink, CONFIG_ZMK_LOG_LEVEL);
 
@@ -22,16 +31,24 @@ LOG_MODULE_REGISTER(zmk_hostlink, CONFIG_ZMK_LOG_LEVEL);
 #define HOSTLINK_UUID_STATE   BT_UUID_128_ENCODE(0x87150001, 0xe023, 0x4257, 0xa933, 0xbd35e7b3ca74)
 #define HOSTLINK_UUID_COMMAND BT_UUID_128_ENCODE(0x87150002, 0xe023, 0x4257, 0xa933, 0xbd35e7b3ca74)
 
-#define HOSTLINK_STATE_VERSION 1
-#define HOSTLINK_STATE_LEN 8
+#define HOSTLINK_STATE_VERSION 2
+#define HOSTLINK_STATE_LEN 13
 #define HOSTLINK_COMMAND_LEN 2
 #define HOSTLINK_BATTERY_UNKNOWN 255
+#define HOSTLINK_PROFILE_UNKNOWN 255
 #define HOSTLINK_COMMAND_QUEUE_DEPTH 4
+
+/* Output flags (state byte 12). The selected transport is in bits 0-1. */
+#define HOSTLINK_OUT_TRANSPORT_USB 1
+#define HOSTLINK_OUT_TRANSPORT_BLE 2
+#define HOSTLINK_OUT_USB_POWERED BIT(2)
+#define HOSTLINK_OUT_USB_HID_READY BIT(3)
 
 /* Index of the state value in hostlink_svc.attrs: service, state declaration, state value. */
 #define HOSTLINK_ATTR_STATE_VALUE 2
 
 BUILD_ASSERT(ZMK_KEYMAP_LAYERS_LEN <= 32, "The layer mask in the state value holds IDs 0..31");
+BUILD_ASSERT(ZMK_BLE_PROFILE_COUNT <= 8, "The profile masks in the state value hold profiles 0..7");
 
 enum hostlink_op {
     HOSTLINK_OP_ACTIVATE = 1,
@@ -60,12 +77,50 @@ static K_WORK_DEFINE(hostlink_command_work, hostlink_command_work_handler);
 K_MSGQ_DEFINE(hostlink_command_msgq, sizeof(struct hostlink_command), HOSTLINK_COMMAND_QUEUE_DEPTH,
               1);
 
+static uint8_t hostlink_output_flags(void) {
+    uint8_t flags = 0;
+
+    switch (zmk_endpoint_get_selected().transport) {
+    case ZMK_TRANSPORT_USB:
+        flags |= HOSTLINK_OUT_TRANSPORT_USB;
+        break;
+    case ZMK_TRANSPORT_BLE:
+        flags |= HOSTLINK_OUT_TRANSPORT_BLE;
+        break;
+    default:
+        break;
+    }
+
+#if IS_ENABLED(CONFIG_ZMK_USB)
+    if (zmk_usb_is_powered()) {
+        flags |= HOSTLINK_OUT_USB_POWERED;
+    }
+    if (zmk_usb_is_hid_ready()) {
+        flags |= HOSTLINK_OUT_USB_HID_READY;
+    }
+#endif
+
+    return flags;
+}
+
 static void hostlink_build_state(uint8_t out[HOSTLINK_STATE_LEN]) {
     uint32_t active_mask = 0;
+    uint8_t paired_mask = 0;
+    uint8_t connected_mask = 0;
+    int active_profile = zmk_ble_active_profile_index();
 
     for (uint8_t id = 0; id < ZMK_KEYMAP_LAYERS_LEN; id++) {
         if (zmk_keymap_layer_active(id)) {
             active_mask |= BIT(id);
+        }
+    }
+
+    for (uint8_t profile = 0; profile < ZMK_BLE_PROFILE_COUNT; profile++) {
+        if (!zmk_ble_profile_is_open(profile)) {
+            paired_mask |= BIT(profile);
+        }
+        if (zmk_ble_profile_is_connected(profile)) {
+            connected_mask |= BIT(profile);
         }
     }
 
@@ -74,6 +129,13 @@ static void hostlink_build_state(uint8_t out[HOSTLINK_STATE_LEN]) {
     sys_put_le32(active_mask, &out[2]);
     out[6] = zmk_battery_state_of_charge();
     out[7] = (uint8_t)atomic_get(&hostlink_peripheral_battery);
+    out[8] = (active_profile >= 0 && active_profile < ZMK_BLE_PROFILE_COUNT)
+                 ? (uint8_t)active_profile
+                 : HOSTLINK_PROFILE_UNKNOWN;
+    out[9] = ZMK_BLE_PROFILE_COUNT;
+    out[10] = paired_mask;
+    out[11] = connected_mask;
+    out[12] = hostlink_output_flags();
 }
 
 static ssize_t hostlink_read_state(struct bt_conn *conn, const struct bt_gatt_attr *attr, void *buf,
@@ -192,10 +254,44 @@ static void hostlink_command_work_handler(struct k_work *work) {
     }
 }
 
-static int hostlink_event_cb(const zmk_event_t *eh) {
-    if (as_zmk_layer_state_changed(eh) != NULL || as_zmk_battery_state_changed(eh) != NULL) {
+/*
+ * A host link (keyboard in the peripheral role) connects or disconnects. ZMK raises no event
+ * for a profile that is not active. Split links use the central role and are skipped.
+ */
+static void hostlink_conn_changed(struct bt_conn *conn) {
+    struct bt_conn_info info;
+
+    if (bt_conn_get_info(conn, &info) == 0 && info.role == BT_CONN_ROLE_PERIPHERAL) {
         k_work_submit(&hostlink_state_work);
     }
+}
+
+static void hostlink_conn_connected(struct bt_conn *conn, uint8_t err) {
+    ARG_UNUSED(err);
+    hostlink_conn_changed(conn);
+}
+
+static void hostlink_conn_disconnected(struct bt_conn *conn, uint8_t reason) {
+    ARG_UNUSED(reason);
+    hostlink_conn_changed(conn);
+}
+
+BT_CONN_CB_DEFINE(hostlink_conn_cb) = {
+    .connected = hostlink_conn_connected,
+    .disconnected = hostlink_conn_disconnected,
+};
+
+static int hostlink_event_cb(const zmk_event_t *eh) {
+    if (as_zmk_layer_state_changed(eh) != NULL || as_zmk_battery_state_changed(eh) != NULL ||
+        as_zmk_ble_active_profile_changed(eh) != NULL || as_zmk_endpoint_changed(eh) != NULL) {
+        k_work_submit(&hostlink_state_work);
+    }
+
+#if IS_ENABLED(CONFIG_ZMK_USB)
+    if (as_zmk_usb_conn_state_changed(eh) != NULL) {
+        k_work_submit(&hostlink_state_work);
+    }
+#endif
 
 #if IS_ENABLED(CONFIG_ZMK_SPLIT_BLE_CENTRAL_BATTERY_LEVEL_FETCHING)
     const struct zmk_peripheral_battery_state_changed *peripheral =
@@ -216,6 +312,11 @@ static int hostlink_event_cb(const zmk_event_t *eh) {
 ZMK_LISTENER(hostlink, hostlink_event_cb);
 ZMK_SUBSCRIPTION(hostlink, zmk_layer_state_changed);
 ZMK_SUBSCRIPTION(hostlink, zmk_battery_state_changed);
+ZMK_SUBSCRIPTION(hostlink, zmk_ble_active_profile_changed);
+ZMK_SUBSCRIPTION(hostlink, zmk_endpoint_changed);
+#if IS_ENABLED(CONFIG_ZMK_USB)
+ZMK_SUBSCRIPTION(hostlink, zmk_usb_conn_state_changed);
+#endif
 #if IS_ENABLED(CONFIG_ZMK_SPLIT_BLE_CENTRAL_BATTERY_LEVEL_FETCHING)
 ZMK_SUBSCRIPTION(hostlink, zmk_peripheral_battery_state_changed);
 #endif

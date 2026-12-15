@@ -3,5 +3,5 @@ config ZMK_HOSTLINK
     depends on ZMK_BLE && (!ZMK_SPLIT || ZMK_SPLIT_ROLE_CENTRAL)
     default n
     help
-      Adds a BLE GATT service with the layer and battery state (notify)
-      and layer commands (write). See README-hostlink.md.
+      Adds a BLE GATT service with the layer, battery, BLE profile and output
+      state (notify) and layer commands (write). See README-hostlink.md.
